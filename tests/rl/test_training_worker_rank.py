@@ -500,6 +500,54 @@ class TestTrainBatchPack(unittest.TestCase):
         torch.testing.assert_close(rows[0][1], torch.tensor([[0.0, 1.0, 2.0, 3.0]]))
         torch.testing.assert_close(rows[1][1], torch.tensor([[4.0, 5.0, 6.0, 7.0, 8.0]]))
 
+    def test_materialize_pad_to_real_len_with_trial_grad_tokens_and_default_capacity(self):
+        # Two samples with non-SP-divisible combined shifted length 7 (3 + 4), capacity 16.
+        first = _make_state(uid=1, prompt_ids=[10, 11], response_ids=[20, 21], supervised_mask=[1, 1])
+        second = _make_state(uid=2, prompt_ids=[10, 11, 12], response_ids=[30, 31], supervised_mask=[0, 1])
+        attr = {**_batch_attr(), "trial_supervised_tokens": [5, 7]}
+        batch = TrainBatch(
+            [first, second],
+            RankPlan(global_indices=(0, 1), steps=(((0, 1),),)),
+            attr,  # type: ignore[arg-type]
+            DistillationTrainerAdapter(None),
+            pack_max_length=16,
+            model_cfg=_worker_config().model_cfg,  # type: ignore[arg-type]
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+
+        # Dynamic pack length (e.g. Teacher real_len=7, not divisible by SP=4): zero tail padding.
+        dynamic_pack = batch.materialize((0, 1), pad_to=7)
+        dynamic_ctx = dynamic_pack.full_data["seq_ctx"]
+        self.assertEqual(dynamic_ctx.input_ids.shape[1], 7)
+        self.assertEqual(dynamic_ctx.num_padding, 0)
+        self.assertEqual(dynamic_pack.full_data["shifted_labels"].shape, (1, 7))
+        torch.testing.assert_close(
+            dynamic_pack.full_data["trial_grad_tokens"],
+            torch.tensor([[0, 5, 5, 0, 0, 0, 7]], dtype=torch.int32),
+        )
+
+        # Default materialize() without pad_to keeps full pack_max_length=16 for Student/Critic/Ref.
+        default_pack = batch.materialize((0, 1))
+        self.assertEqual(default_pack.full_data["seq_ctx"].input_ids.shape[1], 16)
+        self.assertEqual(default_pack.full_data["seq_ctx"].num_padding, 9)
+        self.assertEqual(default_pack.full_data["trial_grad_tokens"].shape, (1, 16))
+        self.assertTrue(torch.all(default_pack.full_data["trial_grad_tokens"][:, 7:] == 0))
+
+        # Validation and empty-pack protection.
+        with self.assertRaisesRegex(ValueError, "pad_to"):
+            batch.materialize((0, 1), pad_to=6)
+        with self.assertRaisesRegex(ValueError, "pad_to"):
+            batch.materialize((0, 1), pad_to=17)
+        for invalid_pad_to in (True, False, 8.0, float("nan")):
+            with self.assertRaisesRegex(ValueError, "pad_to"):
+                batch.materialize((0, 1), pad_to=invalid_pad_to)  # type: ignore[arg-type]
+
+        empty_zero = batch.materialize((), pad_to=0)
+        self.assertEqual(empty_zero.full_data["seq_ctx"].input_ids.shape[1], 1)
+        self.assertEqual(empty_zero.full_data["seq_ctx"].num_padding, 1)
+        self.assertEqual(empty_zero.full_data["trial_grad_tokens"].shape, (1, 1))
+
 
 class TestConfiguredTeacherLossKeys(unittest.TestCase):
     def test_configured_teacher_loss_keys(self):

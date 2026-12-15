@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -28,9 +29,21 @@ def _precompute_float8_dynamic_scale(model: FrozenModel) -> None:
 
 def _normalize_frozen_fsdp_cfg(fsdp_cfg: FSDPConfig | None) -> FSDPConfig:
     if fsdp_cfg is None:
-        return FSDPConfig(recompute_ratio=0, cpu_offload=False, requires_grad=False)
+        return FSDPConfig(
+            recompute_ratio=0.0,
+            vision_recompute_ratio=0.0,
+            cpu_offload=False,
+            requires_grad=False,
+        )
+    updates: dict[str, Any] = {}
     if fsdp_cfg.requires_grad:
-        return fsdp_cfg.model_copy(update={"requires_grad": False})
+        updates["requires_grad"] = False
+    if fsdp_cfg.recompute_ratio != 0.0:
+        updates["recompute_ratio"] = 0.0
+    if fsdp_cfg.vision_recompute_ratio != 0.0:
+        updates["vision_recompute_ratio"] = 0.0
+    if updates:
+        return fsdp_cfg.model_copy(update=updates)
     return fsdp_cfg
 
 

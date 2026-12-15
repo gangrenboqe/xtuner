@@ -300,6 +300,31 @@ class TestGlm53VisionForwardParity:
         with pytest.raises(ValueError, match="merge-aligned patch count"):
             xt_vision(torch.randn(6, patch_dim), torch.tensor([[1, 2, 3]]), sequence_parallel_mesh=_Mesh())
 
+    def test_vision_forward_builds_cpu_max_seqlen_and_coords(self):
+        # grid_thw may live on accelerator after SequenceContext.to(device); forward must
+        # build CPU max_seqlen while keeping cu_seqlens on hidden_states' device.
+        _, xt_vision, _ = _build_models()
+        grid_thw = torch.tensor([[1, 4, 4], [2, 2, 4]])
+        patch_dim = IN_CHANNELS * TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE
+        pixel_values = torch.randn(32, patch_dim)
+        seen_max_seqlens: list[torch.Tensor] = []
+
+        orig_block = xt_vision.blocks[0]
+        orig_forward = orig_block.forward
+
+        def spy_forward(hidden_states, cu_seqlens, max_seqlen, position_embeddings, sequence_parallel_mesh=None):
+            seen_max_seqlens.append(max_seqlen)
+            assert cu_seqlens.device == hidden_states.device
+            return orig_forward(hidden_states, cu_seqlens, max_seqlen, position_embeddings, sequence_parallel_mesh)
+
+        orig_block.forward = spy_forward
+        with torch.no_grad():
+            xt_vision(pixel_values, grid_thw)
+
+        assert len(seen_max_seqlens) == 1
+        assert seen_max_seqlens[0].device.type == "cpu"
+        assert int(seen_max_seqlens[0]) == 16
+
 
 class TestGlm53VisionProductionAttention:
     @pytest.mark.gpu

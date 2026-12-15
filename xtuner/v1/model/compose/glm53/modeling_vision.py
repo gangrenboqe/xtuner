@@ -451,6 +451,9 @@ class Glm53VisionModel(BaseModel):
         sp_size = sequence_parallel_mesh.size() if sequence_parallel_mesh is not None else 1
         split_size: int | None = None
         embed_before_sp = _vision_embed_before_sp()
+        # Keep grid metadata on CPU so coordinate grid generation and max_seqlen
+        # calculation never trigger CUDA stream syncs (e.g. 48 FA3 .item() calls).
+        grid_thw_cpu = grid_thw.cpu()
 
         if embed_before_sp:
             # Full-sequence Conv3D before any SP split matches no-SP / AutoModel CP batch shape.
@@ -459,27 +462,27 @@ class Glm53VisionModel(BaseModel):
             hidden_states = self.patch_embed(hidden_states.to(self.patch_embed.proj.weight.device))
             if sp_size > 1:
                 assert sequence_parallel_mesh is not None
-                hidden_states, grid_thw, split_size = _shard_patches_for_sequence_parallel(
-                    hidden_states, grid_thw, self.spatial_merge_size, sequence_parallel_mesh
+                hidden_states, grid_thw_cpu, split_size = _shard_patches_for_sequence_parallel(
+                    hidden_states, grid_thw_cpu, self.spatial_merge_size, sequence_parallel_mesh
                 )
         else:
             if sp_size > 1:
                 assert sequence_parallel_mesh is not None
-                hidden_states, grid_thw, split_size = _shard_patches_for_sequence_parallel(
-                    hidden_states, grid_thw, self.spatial_merge_size, sequence_parallel_mesh
+                hidden_states, grid_thw_cpu, split_size = _shard_patches_for_sequence_parallel(
+                    hidden_states, grid_thw_cpu, self.spatial_merge_size, sequence_parallel_mesh
                 )
             hidden_states = self.patch_embed(hidden_states.to(self.patch_embed.proj.weight.device))
 
         # Both are derived from the padded global grid: position ids are sharded to match the
         # local patches below (RoPE is applied before the attention all-to-all), while cu_seqlens
         # stays global because the all-to-all hands attention the whole sequence.
-        position_ids = _get_vision_position_ids(grid_thw, self.spatial_merge_size)
-        cu_seqlens = _get_vision_cu_seqlens(grid_thw)
-        # Kept as a tensor, never `int(...item())`: `flash_attn_varlen_func` v2 declares
-        # `max_seqlen_q` as a Tensor and rejects an int outright, and materializing it would also
-        # force a device sync. This mirrors every other XTuner attention call site, which passes
-        # `SequenceContext.max_length_q` (a CPU tensor) straight through.
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+        position_ids = _get_vision_position_ids(grid_thw_cpu, self.spatial_merge_size)
+        cu_seqlens_cpu = _get_vision_cu_seqlens(grid_thw_cpu)
+        # Kept as a CPU tensor, never `int(...item())` and never CUDA: `flash_attn_varlen_func` v2
+        # declares `max_seqlen_q` as a Tensor and FA3 reads `.item()` inside the custom op, which
+        # would force a device sync if `max_seqlen` lived on CUDA. This mirrors `SequenceContext.max_length_q`.
+        max_seqlen = (cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max()
+        cu_seqlens = cu_seqlens_cpu.to(hidden_states.device)
 
         cos, sin = self.rotary_pos_emb(position_ids.to(hidden_states.device))
         if sp_size > 1:
