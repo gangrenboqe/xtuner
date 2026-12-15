@@ -241,14 +241,16 @@ class ActorWorker(RoleWorker):
             self.logger.info(f"Sft Dataloader len: {len(self._sft_dataloader)}")
             self._sft_loss_cfg = worker_cfg.sft_loss_cfg or CELossConfig()
 
+    def _profile_home(self) -> Path:
+        if self.log_dir is not None:
+            return self.log_dir.parent
+        return Path(os.environ.get("WORK_DIR", "."))
+
     def _maybe_profiling(self, global_train_step: int) -> AbstractContextManager[Any]:
         if global_train_step not in self._profile_step:
             return contextlib.nullcontext()
 
-        if self.log_dir is not None:
-            profile_home = self.log_dir.parent
-        else:
-            profile_home = Path(os.environ.get("WORK_DIR", "."))
+        profile_home = self._profile_home()
 
         with contextlib.ExitStack() as stack:
             if self._profile_time:
@@ -258,6 +260,12 @@ class ActorWorker(RoleWorker):
                 memory_dir = profile_home / "profiling_memory" / "train_step" / f"global-step-{global_train_step}"
                 stack.enter_context(profiling_memory(memory_dir))
             return stack.pop_all()
+
+    def _maybe_profile_teacher_stage(self, rollout_step: int) -> AbstractContextManager[Any]:
+        if rollout_step not in self._profile_step or not self._profile_time:
+            return contextlib.nullcontext()
+        time_dir = self._profile_home() / "profiling_time" / "teacher_stage" / f"rollout-step-{rollout_step}"
+        return profiling_time(time_dir)
 
     def _extra_step_metrics(self) -> dict[str, float]:
         if not self._mtp_trainable_parameters:
@@ -422,14 +430,15 @@ class ActorWorker(RoleWorker):
                         ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
                     return ctx
 
-                timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
-                    batch=batch,
-                    pack_indices=pack_indices,
-                    loss_ctx_by_pack=loss_ctx_by_pack,
-                    build_loss_ctx=_build_loss_ctx,
-                    sp_mesh=self.sp_mesh,
-                    pack_max_length=self.config.pack_max_length,
-                )
+                with self._maybe_profile_teacher_stage(self._rollout_step + 1):
+                    timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
+                        batch=batch,
+                        pack_indices=pack_indices,
+                        loss_ctx_by_pack=loss_ctx_by_pack,
+                        build_loss_ctx=_build_loss_ctx,
+                        sp_mesh=self.sp_mesh,
+                        pack_max_length=self.config.pack_max_length,
+                    )
 
             # The grouped Teacher packs are temporary.  Persist their outputs
             # in the original pack's loss context/snapshot so a later

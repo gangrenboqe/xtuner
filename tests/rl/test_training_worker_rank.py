@@ -11,9 +11,11 @@ Covered behavior:
 - template keys materialize on empty packs; mixed presence fails fast.
 """
 
+import contextlib
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -647,3 +649,145 @@ class TestTrainBatchTargets(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "reward score"):
             batch.trajectory_data()
+
+
+class TestTeacherStageTraceProfiling(unittest.TestCase):
+    def test_maybe_profile_teacher_stage(self):
+        from xtuner.v1.rl.trainer import actor_worker as actor_worker_module
+
+        worker = ActorWorker.__new__(ActorWorker)
+        worker.log_dir = Path("/tmp/exp/logs")
+        worker._profile_step = {2}
+        worker._profile_time = False
+
+        recorded_dirs: list[Path] = []
+
+        @contextlib.contextmanager
+        def fake_profiling_time(profile_dir: Path):
+            recorded_dirs.append(profile_dir)
+            yield
+
+        with patch.object(actor_worker_module, "profiling_time", side_effect=fake_profiling_time):
+            with worker._maybe_profile_teacher_stage(2):
+                pass
+            self.assertEqual(recorded_dirs, [])
+
+            worker._profile_time = True
+            with worker._maybe_profile_teacher_stage(1):
+                pass
+            self.assertEqual(recorded_dirs, [])
+
+            with worker._maybe_profile_teacher_stage(2):
+                pass
+            self.assertEqual(recorded_dirs, [Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-2")])
+
+    def test_train_teacher_trace_log_non_distributed_and_sp_rank_gating(self):
+        from xtuner.v1.data_proto.sequence_context import SequenceContext
+        from xtuner.v1.rl.distillation import train_teacher_manager as ttm_module
+        from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager, TrainTeacherPack
+
+        def _make_manager() -> TrainTeacherManager:
+            manager = TrainTeacherManager.__new__(TrainTeacherManager)
+            manager.target_config = SimpleNamespace(uses_topk_targets=False)
+            manager.logprob_config = SimpleNamespace(build=lambda **kw: MagicMock())
+            manager.topk_logprob_config = None
+            manager._teacher_configs = [SimpleNamespace(name="t0", residency="cpu")]
+            manager._teacher_names = ["t0"]
+            manager._teacher_is_composed = [False]
+            manager._teacher_min_sp_local_lengths = [1]
+            manager._prefetch_enabled = False
+            manager._prefetch_executor = None
+            manager._prefetch_future = None
+            manager._prefetch_teacher_index = None
+
+            class _FakeTeacher:
+                def to_device(self, device):
+                    return self
+
+                def __call__(self, *, seq_ctx, loss_ctx):
+                    return SimpleNamespace(loss=torch.zeros_like(seq_ctx.input_ids, dtype=torch.float32))
+
+            manager._teachers = [_FakeTeacher()]
+            manager._fp8_scale_cache = [None]
+            manager._teacher_process_groups = [[]]
+            return manager
+
+        def _run_case(*, sp_mesh, global_max_packs: int):
+            manager = _make_manager()
+            input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            shifted_labels = torch.tensor([[2, 3, 4, -100]], dtype=torch.long)
+            pack = TrainTeacherPack(
+                seq_ctx=SequenceContext.from_input_ids((input_ids,), device="cpu"),
+                shifted_labels=shifted_labels,
+                sample_indices=(0,),
+                sample_lengths=(3,),
+            )
+            loss_ctx = SimpleNamespace(loss_kwargs=SimpleNamespace(shifted_labels=shifted_labels))
+            info_messages: list[str] = []
+            fake_logger = MagicMock()
+            fake_logger.info.side_effect = lambda msg: info_messages.append(msg)
+
+            def fake_split_for_sp(tensor: torch.Tensor, dim: int, sp_mesh, split_size=None) -> torch.Tensor:
+                chunk = tensor.shape[dim] // sp_mesh.size()
+                return tensor.narrow(dim, sp_mesh.get_local_rank() * chunk, chunk).clone()
+
+            def fake_sp_split(tensor: torch.Tensor, sp_mesh, split_dim: int = 1, padding_value: float = 0.0):
+                chunk = tensor.shape[split_dim] // sp_mesh.size()
+                return tensor.narrow(split_dim, sp_mesh.get_local_rank() * chunk, chunk).clone()
+
+            with (
+                patch.object(ttm_module, "DEVICE", "cpu"),
+                patch.object(ttm_module, "logger", fake_logger),
+                patch.object(manager, "_global_max_count", return_value=global_max_packs),
+                patch(
+                    "xtuner.v1.data_proto.sequence_context.split_for_sequence_parallel",
+                    side_effect=fake_split_for_sp,
+                ),
+                patch.object(
+                    ttm_module,
+                    "sp_gather",
+                    side_effect=lambda tensor, mesh, dim=1: torch.cat([tensor, tensor], dim=dim),
+                ),
+                patch.object(ttm_module, "sp_split", side_effect=fake_sp_split),
+            ):
+                manager.compute_teacher_outputs_grouped(
+                    {0: [pack]},
+                    {(0,): loss_ctx},
+                    {0: ((0,), 0, 3)},
+                    sp_mesh=sp_mesh,
+                    pack_max_length=4,
+                )
+            return [m for m in info_messages if m.startswith("[TrainTeacherTrace]")]
+
+        # 1. Non-distributed (dist.is_initialized() == False): logs rank=0 with real + dummy pack stats.
+        with patch.object(ttm_module.dist, "is_initialized", return_value=False):
+            traces = _run_case(sp_mesh=None, global_max_packs=2)
+        self.assertEqual(len(traces), 1)
+        self.assertIn("rank=0 teacher=t0 real_packs=1 dummy_packs=1", traces[0])
+        self.assertIn("real_lens=[3] target_lens=[4] dummy_len=4", traces[0])
+        for field in (
+            "load_s=",
+            "materialize_s=",
+            "resolve_mm_s=",
+            "h2d_split_s=",
+            "fwd_s=",
+            "dummy_fwd_s=",
+            "gather_s=",
+        ):
+            self.assertIn(field, traces[0])
+
+        # 2. Distributed + SP: prints only on sp_rank == 0, suppressed on sp_rank == 1.
+        with (
+            patch.object(ttm_module.dist, "is_available", return_value=True),
+            patch.object(ttm_module.dist, "is_initialized", return_value=True),
+            patch.object(ttm_module.dist, "get_rank", return_value=16),
+        ):
+            sp0_traces = _run_case(
+                sp_mesh=SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0), global_max_packs=1
+            )
+            sp1_traces = _run_case(
+                sp_mesh=SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 1), global_max_packs=1
+            )
+        self.assertEqual(len(sp0_traces), 1)
+        self.assertIn("rank=16 teacher=t0 real_packs=1 dummy_packs=0", sp0_traces[0])
+        self.assertEqual(sp1_traces, [])
