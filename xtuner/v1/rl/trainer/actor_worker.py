@@ -261,11 +261,10 @@ class ActorWorker(RoleWorker):
                 stack.enter_context(profiling_memory(memory_dir))
             return stack.pop_all()
 
-    def _maybe_profile_teacher_stage(self, rollout_step: int) -> AbstractContextManager[Any]:
+    def _teacher_stage_profile_dir(self, rollout_step: int) -> Path | None:
         if rollout_step not in self._profile_step or not self._profile_time:
-            return contextlib.nullcontext()
-        time_dir = self._profile_home() / "profiling_time" / "teacher_stage" / f"rollout-step-{rollout_step}"
-        return profiling_time(time_dir)
+            return None
+        return self._profile_home() / "profiling_time" / "teacher_stage" / f"rollout-step-{rollout_step}"
 
     def _extra_step_metrics(self) -> dict[str, float]:
         if not self._mtp_trainable_parameters:
@@ -430,15 +429,19 @@ class ActorWorker(RoleWorker):
                         ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
                     return ctx
 
-                with self._maybe_profile_teacher_stage(self._rollout_step + 1):
-                    timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
-                        batch=batch,
-                        pack_indices=pack_indices,
-                        loss_ctx_by_pack=loss_ctx_by_pack,
-                        build_loss_ctx=_build_loss_ctx,
-                        sp_mesh=self.sp_mesh,
-                        pack_max_length=self.config.pack_max_length,
-                    )
+                profile_dir = self._teacher_stage_profile_dir(self._rollout_step + 1)
+                teacher_kwargs: dict[str, Any] = {}
+                if profile_dir is not None:
+                    teacher_kwargs["profile_dir"] = profile_dir
+                timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
+                    batch=batch,
+                    pack_indices=pack_indices,
+                    loss_ctx_by_pack=loss_ctx_by_pack,
+                    build_loss_ctx=_build_loss_ctx,
+                    sp_mesh=self.sp_mesh,
+                    pack_max_length=self.config.pack_max_length,
+                    **teacher_kwargs,
+                )
 
             # The grouped Teacher packs are temporary.  Persist their outputs
             # in the original pack's loss context/snapshot so a later

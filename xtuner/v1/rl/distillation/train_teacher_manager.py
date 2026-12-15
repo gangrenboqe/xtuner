@@ -3,9 +3,10 @@ from __future__ import annotations
 import gc
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
 
 import torch
@@ -18,6 +19,7 @@ from xtuner.v1.loss import LogProbConfig, LogProbContext, TopKLogProbConfig, Top
 from xtuner.v1.loss.utils import sp_gather, sp_split
 from xtuner.v1.model.base import BaseModel as XtunerBaseModel
 from xtuner.v1.model.compose.base import BaseComposeConfig, BaseComposeModel
+from xtuner.v1.profiler import profiling_time
 from xtuner.v1.rl.model_utils import (
     FrozenModel,
     _precompute_float8_dynamic_scale,
@@ -330,6 +332,7 @@ class TrainTeacherManager:
         build_loss_ctx: Callable[[FullPack], BaseRLLossContext],
         sp_mesh=None,
         pack_max_length: int,
+        profile_dir: Path | None = None,
     ) -> TrainTeacherTimings:
         """Scan original training packs, regroup samples by Teacher, and fill
         loss contexts."""
@@ -410,12 +413,17 @@ class TrainTeacherManager:
             ]
 
         # Step 3: 按 Teacher 依次前向,并把输出 scatter 回原始 pack 的 loss ctx。
+        grouped_kwargs: dict[str, Any] = {
+            "sp_mesh": sp_mesh,
+            "pack_max_length": pack_max_length,
+        }
+        if profile_dir is not None:
+            grouped_kwargs["profile_dir"] = profile_dir
         return self.compute_teacher_outputs_grouped(
             teacher_packs,
             loss_ctx_by_pack,
             sample_locations,
-            sp_mesh=sp_mesh,
-            pack_max_length=pack_max_length,
+            **grouped_kwargs,
         )
 
     @torch.no_grad()
@@ -427,6 +435,7 @@ class TrainTeacherManager:
         *,
         sp_mesh=None,
         pack_max_length: int | None = None,
+        profile_dir: Path | None = None,
     ) -> TrainTeacherTimings:
         """Run Teacher-specific logical packs and scatter results to source
         packs.
@@ -524,26 +533,30 @@ class TrainTeacherManager:
                     ) as teacher:
                         teacher_timing = timings.by_teacher.get(teacher_name)
                         trace_stats.load_s = teacher_timing.onload if teacher_timing is not None else 0.0
-                        for local_pack_index in range(num_local_packs):
-                            pack_entry = (
-                                teacher_local_packs[local_pack_index]
-                                if local_pack_index < len(teacher_local_packs)
-                                else None
-                            )
-                            self._run_teacher_pack(
-                                teacher,
-                                pack_entry,
-                                teacher_name=teacher_name,
-                                is_composed=is_composed,
-                                uses_topk=uses_topk,
-                                sp_mesh=sp_mesh,
-                                sp_enabled=sp_enabled,
-                                pack_max_length=pack_max_length,
-                                required_length=required_length,
-                                output_buffers=output_buffers,
-                                sample_locations=sample_locations,
-                                trace_stats=trace_stats,
-                            )
+                        profile_ctx = (
+                            profiling_time(profile_dir / teacher_name) if profile_dir is not None else nullcontext()
+                        )
+                        with profile_ctx:
+                            for local_pack_index in range(num_local_packs):
+                                pack_entry = (
+                                    teacher_local_packs[local_pack_index]
+                                    if local_pack_index < len(teacher_local_packs)
+                                    else None
+                                )
+                                self._run_teacher_pack(
+                                    teacher,
+                                    pack_entry,
+                                    teacher_name=teacher_name,
+                                    is_composed=is_composed,
+                                    uses_topk=uses_topk,
+                                    sp_mesh=sp_mesh,
+                                    sp_enabled=sp_enabled,
+                                    pack_max_length=pack_max_length,
+                                    required_length=required_length,
+                                    output_buffers=output_buffers,
+                                    sample_locations=sample_locations,
+                                    trace_stats=trace_stats,
+                                )
                         if _sp_local_rank(sp_mesh) == 0:
                             logger.info(
                                 f"[TrainTeacherTrace] rank={_global_rank()} teacher={teacher_name} "

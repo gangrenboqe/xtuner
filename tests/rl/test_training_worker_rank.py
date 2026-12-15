@@ -652,34 +652,123 @@ class TestTrainBatchTargets(unittest.TestCase):
 
 
 class TestTeacherStageTraceProfiling(unittest.TestCase):
-    def test_maybe_profile_teacher_stage(self):
-        from xtuner.v1.rl.trainer import actor_worker as actor_worker_module
+    def test_teacher_stage_profile_dir_and_forward_only_scope(self):
+        from xtuner.v1.data_proto.sequence_context import SequenceContext
+        from xtuner.v1.rl.distillation import train_teacher_manager as ttm_module
+        from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager, TrainTeacherPack
 
         worker = ActorWorker.__new__(ActorWorker)
         worker.log_dir = Path("/tmp/exp/logs")
         worker._profile_step = {2}
         worker._profile_time = False
 
+        self.assertIsNone(worker._teacher_stage_profile_dir(2))
+        worker._profile_time = True
+        self.assertIsNone(worker._teacher_stage_profile_dir(1))
+        profile_dir = worker._teacher_stage_profile_dir(2)
+        self.assertEqual(profile_dir, Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-2"))
+
+        events: list[str] = []
         recorded_dirs: list[Path] = []
 
         @contextlib.contextmanager
-        def fake_profiling_time(profile_dir: Path):
-            recorded_dirs.append(profile_dir)
-            yield
+        def fake_profiling_time(target_dir: Path):
+            recorded_dirs.append(target_dir)
+            events.append(f"profile_enter:{target_dir.name}")
+            try:
+                yield
+            finally:
+                events.append(f"profile_exit:{target_dir.name}")
 
-        with patch.object(actor_worker_module, "profiling_time", side_effect=fake_profiling_time):
-            with worker._maybe_profile_teacher_stage(2):
-                pass
-            self.assertEqual(recorded_dirs, [])
+        manager = TrainTeacherManager.__new__(TrainTeacherManager)
+        manager.target_config = SimpleNamespace(uses_topk_targets=False)
+        manager.logprob_config = SimpleNamespace(build=lambda **kw: MagicMock())
+        manager.topk_logprob_config = None
+        manager._teacher_configs = [
+            SimpleNamespace(name="science_teacher", residency="cpu"),
+            SimpleNamespace(name="code_teacher", residency="cpu"),
+        ]
+        manager._teacher_names = ["science_teacher", "code_teacher"]
+        manager._teacher_is_composed = [False, False]
+        manager._teacher_min_sp_local_lengths = [1, 1]
+        manager._prefetch_enabled = False
+        manager._prefetch_executor = None
+        manager._prefetch_future = None
+        manager._prefetch_teacher_index = None
 
-            worker._profile_time = True
-            with worker._maybe_profile_teacher_stage(1):
-                pass
-            self.assertEqual(recorded_dirs, [])
+        class _FakeTeacher:
+            def __init__(self, name: str):
+                self._name = name
 
-            with worker._maybe_profile_teacher_stage(2):
-                pass
-            self.assertEqual(recorded_dirs, [Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-2")])
+            def to_device(self, device):
+                events.append(f"to_device:{self._name}:{device}")
+                return self
+
+            def __call__(self, *, seq_ctx, loss_ctx):
+                events.append(f"forward:{self._name}")
+                return SimpleNamespace(loss=torch.zeros_like(seq_ctx.input_ids, dtype=torch.float32))
+
+        manager._teachers = [_FakeTeacher("science_teacher"), _FakeTeacher("code_teacher")]
+        manager._fp8_scale_cache = [None, None]
+        manager._teacher_process_groups = [[], []]
+
+        input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+        shifted_labels = torch.tensor([[2, 3, 4, -100]], dtype=torch.long)
+        pack0 = TrainTeacherPack(
+            seq_ctx=SequenceContext.from_input_ids((input_ids,), device="cpu"),
+            shifted_labels=shifted_labels,
+            sample_indices=(0,),
+            sample_lengths=(3,),
+        )
+        pack1 = TrainTeacherPack(
+            seq_ctx=SequenceContext.from_input_ids((input_ids,), device="cpu"),
+            shifted_labels=shifted_labels,
+            sample_indices=(1,),
+            sample_lengths=(3,),
+        )
+        loss_ctx0 = SimpleNamespace(loss_kwargs=SimpleNamespace(shifted_labels=shifted_labels))
+        loss_ctx1 = SimpleNamespace(loss_kwargs=SimpleNamespace(shifted_labels=shifted_labels))
+
+        with (
+            patch.object(ttm_module, "DEVICE", "cpu"),
+            patch.object(ttm_module, "profiling_time", side_effect=fake_profiling_time),
+            patch.object(ttm_module.dist, "is_initialized", return_value=False),
+            patch.object(manager, "_global_max_count", return_value=1),
+        ):
+            manager.compute_teacher_outputs_grouped(
+                {0: [pack0], 1: [pack1]},
+                {(0,): loss_ctx0, (1,): loss_ctx1},
+                {0: ((0,), 0, 3), 1: ((1,), 0, 3)},
+                sp_mesh=None,
+                pack_max_length=4,
+                profile_dir=profile_dir,
+            )
+
+        self.assertEqual(
+            recorded_dirs,
+            [
+                Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-2/science_teacher"),
+                Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-2/code_teacher"),
+            ],
+        )
+        # Weight load/offload (to_device) must happen strictly outside profiling_time.
+        self.assertEqual(
+            events,
+            [
+                "to_device:science_teacher:cpu",
+                "profile_enter:science_teacher",
+                "forward:science_teacher",
+                "profile_exit:science_teacher",
+                "to_device:science_teacher:cpu",
+                "to_device:code_teacher:cpu",
+                "profile_enter:code_teacher",
+                "forward:code_teacher",
+                "profile_exit:code_teacher",
+                "to_device:code_teacher:cpu",
+                "to_device:science_teacher:cpu",
+                "to_device:code_teacher:cpu",
+            ],
+        )
 
     def test_train_teacher_trace_log_non_distributed_and_sp_rank_gating(self):
         from xtuner.v1.data_proto.sequence_context import SequenceContext
