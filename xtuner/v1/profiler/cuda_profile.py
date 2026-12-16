@@ -23,6 +23,10 @@ def _rank() -> int:
     return int(os.environ.get("RANK", "0"))
 
 
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true")
+
+
 def _should_profile_rank() -> bool:
     ranks = os.environ.get("PROFILE_RANKS", "all").strip().lower()
     if ranks == "all":
@@ -62,12 +66,12 @@ class TimeProfiler:
             prof.export_chrome_trace(f"{self.profile_dir}/rank{rank}_trace.json")
             logger.info(f"Finished dumping profiler traces in {time.monotonic() - begin:.2f} seconds")
 
-        record_shapes = os.environ.get("PROFILE_RECORD_SHAPES", "0").strip() == "1"
+        record_shapes = _env_flag("PROFILE_RECORD_SHAPES")
+        activities = [torch.profiler.ProfilerActivity.CUDA]
+        if _env_flag("PROFILE_CPU_ACTIVITIES"):
+            activities.insert(0, torch.profiler.ProfilerActivity.CPU)
         self.profiler = torch.profiler.profile(
-            activities=[
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-            ],
+            activities=activities,
             on_trace_ready=trace_handler,
             record_shapes=record_shapes,
         )

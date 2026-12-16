@@ -242,8 +242,9 @@ class ActorWorker(RoleWorker):
             self._sft_loss_cfg = worker_cfg.sft_loss_cfg or CELossConfig()
 
     def _profile_home(self) -> Path:
-        if self.log_dir is not None:
-            return self.log_dir.parent
+        log_dir = getattr(self, "log_dir", None)
+        if log_dir is not None:
+            return log_dir.parent
         return Path(os.environ.get("WORK_DIR", "."))
 
     def _maybe_profiling(self, global_train_step: int) -> AbstractContextManager[Any]:
@@ -260,11 +261,6 @@ class ActorWorker(RoleWorker):
                 memory_dir = profile_home / "profiling_memory" / "train_step" / f"global-step-{global_train_step}"
                 stack.enter_context(profiling_memory(memory_dir))
             return stack.pop_all()
-
-    def _teacher_stage_profile_dir(self, rollout_step: int) -> Path | None:
-        if rollout_step not in self._profile_step or not self._profile_time:
-            return None
-        return self._profile_home() / "profiling_time" / "teacher_stage" / f"rollout-step-{rollout_step}"
 
     def _extra_step_metrics(self) -> dict[str, float]:
         if not self._mtp_trainable_parameters:
@@ -429,10 +425,7 @@ class ActorWorker(RoleWorker):
                         ctx.bind_actor_snapshot(snapshots_by_pack[full_pack.indices])
                     return ctx
 
-                profile_dir = self._teacher_stage_profile_dir(self._rollout_step + 1)
-                teacher_kwargs: dict[str, Any] = {}
-                if profile_dir is not None:
-                    teacher_kwargs["profile_dir"] = profile_dir
+                profile_dir = TrainTeacherManager.resolve_profile_dir(self._rollout_step + 1, self._profile_home())
                 timings = self._train_teacher_manager.compute_teacher_outputs_for_batch(
                     batch=batch,
                     pack_indices=pack_indices,
@@ -440,7 +433,7 @@ class ActorWorker(RoleWorker):
                     build_loss_ctx=_build_loss_ctx,
                     sp_mesh=self.sp_mesh,
                     pack_max_length=self.config.pack_max_length,
-                    **teacher_kwargs,
+                    **({"profile_dir": profile_dir} if profile_dir is not None else {}),
                 )
 
             # The grouped Teacher packs are temporary.  Persist their outputs

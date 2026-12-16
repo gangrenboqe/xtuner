@@ -81,14 +81,19 @@ def _sp_local_rank(sp_mesh: Any) -> int:
     if sp_mesh is None or sp_mesh.size() <= 1:
         return 0
     get_local_rank = getattr(sp_mesh, "get_local_rank", None)
-    if callable(get_local_rank):
-        return int(get_local_rank())
-    return 0
+    return int(get_local_rank()) if callable(get_local_rank) else 0
+
+
+def _profile_teacher_names() -> set[str] | None:
+    raw = os.environ.get("PROFILE_TEACHER_NAMES", "").strip()
+    if not raw:
+        return None
+    return {name.strip() for name in raw.split(",") if name.strip()} or None
 
 
 def _profile_teacher_max_packs() -> int:
-    raw = os.environ.get("PROFILE_TEACHER_MAX_PACKS", "0").strip()
-    return int(raw) if raw else 0
+    raw = os.environ.get("PROFILE_TEACHER_MAX_PACKS", "").strip()
+    return int(raw) if raw else 1
 
 
 @dataclass
@@ -98,11 +103,12 @@ class _TeacherTraceStats:
     real_lens: list[int] = field(default_factory=list)
     target_lens: list[int] = field(default_factory=list)
     dummy_len: int = 0
+    mm_patches: int = 0
     load_s: float = 0.0
     materialize_s: float = 0.0
     resolve_mm_s: float = 0.0
     h2d_split_s: float = 0.0
-    fwd_s: float = 0.0
+    real_fwd_s: float = 0.0
     dummy_fwd_s: float = 0.0
     gather_s: float = 0.0
 
@@ -204,6 +210,20 @@ class TrainTeacherManager:
         self._prefetch_executor: ThreadPoolExecutor | None = None
         self._prefetch_future: Future[tuple[FrozenModel, Any]] | None = None
         self._prefetch_teacher_index: int | None = None
+
+    @staticmethod
+    def resolve_profile_dir(rollout_step: int, default_home: Path) -> Path | None:
+        """Resolve the Teacher profiling directory for ``rollout_step`` from
+        ``PROFILE_TEACHER_STEPS`` and optional ``PROFILE_TEACHER_DIR``."""
+        raw_steps = os.environ.get("PROFILE_TEACHER_STEPS", "").strip()
+        if not raw_steps:
+            return None
+        steps = {int(step.strip()) for step in raw_steps.split(",") if step.strip()}
+        if rollout_step not in steps:
+            return None
+        raw_dir = os.environ.get("PROFILE_TEACHER_DIR", "").strip()
+        base_dir = Path(raw_dir) if raw_dir else default_home / "profiling_time" / "teacher_stage"
+        return base_dir / f"rollout-step-{rollout_step}"
 
     @property
     def teacher_count(self) -> int:
@@ -445,17 +465,13 @@ class TrainTeacherManager:
             ]
 
         # Step 3: 按 Teacher 依次前向,并把输出 scatter 回原始 pack 的 loss ctx。
-        grouped_kwargs: dict[str, Any] = {
-            "sp_mesh": sp_mesh,
-            "pack_max_length": pack_max_length,
-        }
-        if profile_dir is not None:
-            grouped_kwargs["profile_dir"] = profile_dir
         return self.compute_teacher_outputs_grouped(
             teacher_packs,
             loss_ctx_by_pack,
             sample_locations,
-            **grouped_kwargs,
+            sp_mesh=sp_mesh,
+            pack_max_length=pack_max_length,
+            **({"profile_dir": profile_dir} if profile_dir is not None else {}),
         )
 
     @torch.no_grad()
@@ -528,6 +544,8 @@ class TrainTeacherManager:
                 active_teacher_indices.append(teacher_index)
                 active_pack_counts[teacher_index] = global_pack_count
 
+        profile_names = _profile_teacher_names() if profile_dir is not None else None
+        max_profile_packs = _profile_teacher_max_packs() if profile_dir is not None else 0
         timings = TrainTeacherTimings()
         try:
             if (
@@ -588,8 +606,7 @@ class TrainTeacherManager:
                                     trace_stats=trace_stats,
                                 )
 
-                        if profile_dir is not None:
-                            max_profile_packs = _profile_teacher_max_packs()
+                        if profile_dir is not None and (profile_names is None or teacher_name in profile_names):
                             profiled_packs = (
                                 min(max_profile_packs, num_local_packs) if max_profile_packs > 0 else num_local_packs
                             )
@@ -603,11 +620,12 @@ class TrainTeacherManager:
                             logger.info(
                                 f"[TrainTeacherTrace] rank={_global_rank()} teacher={teacher_name} "
                                 f"real_packs={trace_stats.real_packs} dummy_packs={trace_stats.dummy_packs} "
-                                f"real_lens={trace_stats.real_lens} target_lens={trace_stats.target_lens} "
-                                f"dummy_len={trace_stats.dummy_len} "
+                                f"real_tokens={sum(trace_stats.real_lens)} real_lens={trace_stats.real_lens} "
+                                f"target_lens={trace_stats.target_lens} dummy_len={trace_stats.dummy_len} "
+                                f"mm_patches={trace_stats.mm_patches} "
                                 f"load_s={trace_stats.load_s:.3f} materialize_s={trace_stats.materialize_s:.3f} "
                                 f"resolve_mm_s={trace_stats.resolve_mm_s:.3f} h2d_split_s={trace_stats.h2d_split_s:.3f} "
-                                f"fwd_s={trace_stats.fwd_s:.3f} dummy_fwd_s={trace_stats.dummy_fwd_s:.3f} "
+                                f"real_fwd_s={trace_stats.real_fwd_s:.3f} dummy_fwd_s={trace_stats.dummy_fwd_s:.3f} "
                                 f"gather_s={trace_stats.gather_s:.3f}"
                             )
                 finally:
@@ -704,6 +722,10 @@ class TrainTeacherManager:
                     resolve_mm_inputs(seq_ctx)
                 if trace_stats is not None:
                     trace_stats.resolve_mm_s += time.perf_counter() - t0
+                    for field_name in MM_PIXEL_FIELDS:
+                        val = getattr(seq_ctx, field_name, None)
+                        if isinstance(val, torch.Tensor) and val.ndim > 0:
+                            trace_stats.mm_patches += int(val.shape[0])
             t0 = time.perf_counter()
             with torch.profiler.record_function(f"teacher.{teacher_name}.h2d_split"):
                 seq_ctx = seq_ctx.to(DEVICE)
@@ -761,7 +783,7 @@ class TrainTeacherManager:
                 loss_ctx={"lm": loss_ctx},
             )
         if trace_stats is not None:
-            trace_stats.fwd_s += time.perf_counter() - t0
+            trace_stats.real_fwd_s += time.perf_counter() - t0
 
         # Teacher output is local under SP.  Gather only
         # the log-probs/top-k ids needed for distillation;
@@ -986,34 +1008,33 @@ class TrainTeacherManager:
         )
 
         onload_begin = time.perf_counter()
-        with torch.profiler.record_function(f"teacher.{teacher_config.name}.load"):
-            teacher = self._teachers[teacher_index]
-            if teacher is None and teacher_config.residency == "disk":
-                teacher = self._take_teacher_prefetch(teacher_index)
-                if teacher is None:
-                    teacher = self._build_disk_teacher(teacher_index, DEVICE)
-            elif teacher is None:
-                teacher = build_frozen_model(
-                    self._teacher_build_model_cfg(teacher_index),
-                    teacher_config.model_path,
-                    teacher_config.fsdp_cfg,
-                    precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
-                )
+        teacher = self._teachers[teacher_index]
+        if teacher is None and teacher_config.residency == "disk":
+            teacher = self._take_teacher_prefetch(teacher_index)
             if teacher is None:
-                raise RuntimeError(f"Failed to materialize Teacher {teacher_config.name!r}")
-            self._teachers[teacher_index] = teacher
-            h2d_begin = time.monotonic()
-            teacher.to_device(DEVICE)
-            # ``to_device`` recreates FP8 parameter wrappers without the cached
-            # dynamic scales. The Teacher is frozen, so reattach the scales cached
-            # from the first onload instead of recomputing them every step.
-            self._onload_fp8_scales(teacher, teacher_index)
-            h2d_elapsed = time.monotonic() - h2d_begin
-            # The grouped caller passes the next *active* Teacher explicitly.
-            # Do not fall back to ``teacher_index + 1``: a configured Teacher may
-            # have no samples in this batch and must not be prefetched.
-            if teacher_config.residency == "disk" and prefetch_next_teacher_index is not None:
-                self._start_teacher_prefetch(prefetch_next_teacher_index)
+                teacher = self._build_disk_teacher(teacher_index, DEVICE)
+        elif teacher is None:
+            teacher = build_frozen_model(
+                self._teacher_build_model_cfg(teacher_index),
+                teacher_config.model_path,
+                teacher_config.fsdp_cfg,
+                precompute_fp8_scales=self._fp8_scale_cache[teacher_index] is None,
+            )
+        if teacher is None:
+            raise RuntimeError(f"Failed to materialize Teacher {teacher_config.name!r}")
+        self._teachers[teacher_index] = teacher
+        h2d_begin = time.monotonic()
+        teacher.to_device(DEVICE)
+        # ``to_device`` recreates FP8 parameter wrappers without the cached
+        # dynamic scales. The Teacher is frozen, so reattach the scales cached
+        # from the first onload instead of recomputing them every step.
+        self._onload_fp8_scales(teacher, teacher_index)
+        h2d_elapsed = time.monotonic() - h2d_begin
+        # The grouped caller passes the next *active* Teacher explicitly.
+        # Do not fall back to ``teacher_index + 1``: a configured Teacher may
+        # have no samples in this batch and must not be prefetched.
+        if teacher_config.residency == "disk" and prefetch_next_teacher_index is not None:
+            self._start_teacher_prefetch(prefetch_next_teacher_index)
         onload_elapsed = time.perf_counter() - onload_begin
         timings.onload += onload_elapsed
         if teacher_timing is not None:
