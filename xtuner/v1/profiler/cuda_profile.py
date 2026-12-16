@@ -57,23 +57,19 @@ class TimeProfiler:
 
         def trace_handler(prof):
             self.profile_dir.mkdir(parents=True, exist_ok=True)
-            total_device_time = self.get_total_time(prof.key_averages())
-
             logger.info(f"Dumping profiler traces at step to {self.profile_dir}")
             begin = time.monotonic()
-            prof.export_chrome_trace(f"{self.profile_dir}/rank{rank}_trace_time-{total_device_time}.json")
-            logger.info(
-                f"Finished dumping profiler traces in {time.monotonic() - begin:.2f} seconds, "
-                f"total device time: {total_device_time}"
-            )
+            prof.export_chrome_trace(f"{self.profile_dir}/rank{rank}_trace.json")
+            logger.info(f"Finished dumping profiler traces in {time.monotonic() - begin:.2f} seconds")
 
+        record_shapes = os.environ.get("PROFILE_RECORD_SHAPES", "0").strip() == "1"
         self.profiler = torch.profiler.profile(
             activities=[
                 torch.profiler.ProfilerActivity.CPU,
                 torch.profiler.ProfilerActivity.CUDA,
             ],
             on_trace_ready=trace_handler,
-            record_shapes=True,
+            record_shapes=record_shapes,
         )
         self.profiler.__enter__()
         return self

@@ -12,6 +12,8 @@ Covered behavior:
 """
 
 import contextlib
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -880,3 +882,116 @@ class TestTeacherStageTraceProfiling(unittest.TestCase):
         self.assertEqual(len(sp0_traces), 1)
         self.assertIn("rank=16 teacher=t0 real_packs=1 dummy_packs=0", sp0_traces[0])
         self.assertEqual(sp1_traces, [])
+
+    def test_profile_teacher_max_packs_and_lightweight_time_profiler(self):
+        from xtuner.v1.data_proto.sequence_context import SequenceContext
+        from xtuner.v1.profiler import cuda_profile
+        from xtuner.v1.rl.distillation import train_teacher_manager as ttm_module
+        from xtuner.v1.rl.distillation.train_teacher_manager import TrainTeacherManager, TrainTeacherPack
+
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def fake_profiling_time(target_dir: Path):
+            events.append(f"profile_enter:{target_dir.name}")
+            try:
+                yield
+            finally:
+                events.append(f"profile_exit:{target_dir.name}")
+
+        manager = TrainTeacherManager.__new__(TrainTeacherManager)
+        manager.target_config = SimpleNamespace(uses_topk_targets=False)
+        manager.logprob_config = SimpleNamespace(build=lambda **kw: MagicMock())
+        manager.topk_logprob_config = None
+        manager._teacher_configs = [SimpleNamespace(name="t0", residency="cpu")]
+        manager._teacher_names = ["t0"]
+        manager._teacher_is_composed = [False]
+        manager._teacher_min_sp_local_lengths = [1]
+        manager._prefetch_enabled = False
+        manager._prefetch_executor = None
+        manager._prefetch_future = None
+        manager._prefetch_teacher_index = None
+
+        class _FakeTeacher:
+            def to_device(self, device):
+                return self
+
+            def __call__(self, *, seq_ctx, loss_ctx):
+                events.append(f"forward:{int(seq_ctx.input_ids[0, 0].item())}")
+                return SimpleNamespace(loss=torch.zeros_like(seq_ctx.input_ids, dtype=torch.float32))
+
+        manager._teachers = [_FakeTeacher()]
+        manager._fp8_scale_cache = [None]
+        manager._teacher_process_groups = [[]]
+
+        shifted_labels = torch.tensor([[2, 3, 4, -100]], dtype=torch.long)
+        pack0 = TrainTeacherPack(
+            seq_ctx=SequenceContext.from_input_ids((torch.tensor([[10, 2, 3, 4]], dtype=torch.long),), device="cpu"),
+            shifted_labels=shifted_labels,
+            sample_indices=(0,),
+            sample_lengths=(3,),
+        )
+        pack1 = TrainTeacherPack(
+            seq_ctx=SequenceContext.from_input_ids((torch.tensor([[20, 2, 3, 4]], dtype=torch.long),), device="cpu"),
+            shifted_labels=shifted_labels,
+            sample_indices=(1,),
+            sample_lengths=(3,),
+        )
+        loss_ctx0 = SimpleNamespace(loss_kwargs=SimpleNamespace(shifted_labels=shifted_labels))
+        loss_ctx1 = SimpleNamespace(loss_kwargs=SimpleNamespace(shifted_labels=shifted_labels))
+
+        with (
+            patch.dict(os.environ, {"PROFILE_TEACHER_MAX_PACKS": "1"}, clear=False),
+            patch.object(ttm_module, "DEVICE", "cpu"),
+            patch.object(ttm_module, "profiling_time", side_effect=fake_profiling_time),
+            patch.object(ttm_module.dist, "is_initialized", return_value=False),
+            patch.object(manager, "_global_max_count", return_value=2),
+        ):
+            manager.compute_teacher_outputs_grouped(
+                {0: [pack0, pack1]},
+                {(0,): loss_ctx0, (1,): loss_ctx1},
+                {0: ((0,), 0, 3), 1: ((1,), 0, 3)},
+                sp_mesh=None,
+                pack_max_length=4,
+                profile_dir=Path("/tmp/exp/profiling_time/teacher_stage/rollout-step-1"),
+            )
+
+        self.assertEqual(events, ["profile_enter:t0", "forward:10", "profile_exit:t0", "forward:20"])
+
+        # TimeProfiler must not call prof.key_averages(), exports rank{rank}_trace.json, and honors PROFILE_RECORD_SHAPES.
+        captured_kwargs: list[dict] = []
+        exported_paths: list[str] = []
+
+        class _FakeProfiler:
+            def __init__(self, **kwargs):
+                captured_kwargs.append(kwargs)
+                self._handler = kwargs["on_trace_ready"]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self._handler(self)
+
+            def key_averages(self):
+                raise AssertionError("key_averages() must not be called")
+
+            def export_chrome_trace(self, path: str):
+                exported_paths.append(path)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile_dir = Path(tmpdir) / "trace"
+            with (
+                patch.object(cuda_profile.dist, "is_initialized", return_value=False),
+                patch.object(cuda_profile.torch.profiler, "profile", side_effect=_FakeProfiler),
+            ):
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("PROFILE_RECORD_SHAPES", None)
+                    with cuda_profile.TimeProfiler(profile_dir):
+                        pass
+                with patch.dict(os.environ, {"PROFILE_RECORD_SHAPES": "1"}, clear=False):
+                    with cuda_profile.TimeProfiler(profile_dir):
+                        pass
+
+        self.assertEqual([kw["record_shapes"] for kw in captured_kwargs], [False, True])
+        self.assertEqual(exported_paths, [f"{profile_dir}/rank0_trace.json", f"{profile_dir}/rank0_trace.json"])

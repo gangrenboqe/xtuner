@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import gc
+import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -82,6 +83,11 @@ def _sp_local_rank(sp_mesh: Any) -> int:
     if callable(get_local_rank):
         return int(get_local_rank())
     return 0
+
+
+def _profile_teacher_max_packs() -> int:
+    raw = os.environ.get("PROFILE_TEACHER_MAX_PACKS", "0").strip()
+    return int(raw) if raw else 0
 
 
 @dataclass
@@ -533,11 +539,9 @@ class TrainTeacherManager:
                     ) as teacher:
                         teacher_timing = timings.by_teacher.get(teacher_name)
                         trace_stats.load_s = teacher_timing.onload if teacher_timing is not None else 0.0
-                        profile_ctx = (
-                            profiling_time(profile_dir / teacher_name) if profile_dir is not None else nullcontext()
-                        )
-                        with profile_ctx:
-                            for local_pack_index in range(num_local_packs):
+
+                        def _run_pack_range(start_idx: int, end_idx: int) -> None:
+                            for local_pack_index in range(start_idx, end_idx):
                                 pack_entry = (
                                     teacher_local_packs[local_pack_index]
                                     if local_pack_index < len(teacher_local_packs)
@@ -557,6 +561,18 @@ class TrainTeacherManager:
                                     sample_locations=sample_locations,
                                     trace_stats=trace_stats,
                                 )
+
+                        if profile_dir is not None:
+                            max_profile_packs = _profile_teacher_max_packs()
+                            profiled_packs = (
+                                min(max_profile_packs, num_local_packs) if max_profile_packs > 0 else num_local_packs
+                            )
+                            with profiling_time(profile_dir / teacher_name):
+                                _run_pack_range(0, profiled_packs)
+                            if profiled_packs < num_local_packs:
+                                _run_pack_range(profiled_packs, num_local_packs)
+                        else:
+                            _run_pack_range(0, num_local_packs)
                         if _sp_local_rank(sp_mesh) == 0:
                             logger.info(
                                 f"[TrainTeacherTrace] rank={_global_rank()} teacher={teacher_name} "
